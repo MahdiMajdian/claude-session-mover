@@ -1,0 +1,4 @@
+#!/bin/bash
+# Opens Claude Session Mover in a Terminal window.
+HERE="$(cd "$(dirname "$0")/../Resources" && pwd)"
+open -a Terminal "$HERE/run.command"

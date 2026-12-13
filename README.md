@@ -41,7 +41,7 @@ Open Terminal and type `session-mover`. (Without Homebrew you can also open it f
 
 Press **n** to name an account (for example "Personal" or "Work"), **u** to undo the last switch, and **q** to quit.
 
-**Sidebar sections:** if the account you switch to doesn't have your sections yet, a message to recreate them is copied for you. Start a session in the Code tab and paste it (⌘V), and Claude recreates them.
+**Sidebar sections come along too.** The account you switch to gets the sections of the account you were using, with the same sessions in them, in the same order, and the same view settings. Sections it already has are reused, never duplicated. (If that ever can't be done, a message to recreate them is copied for you instead: start a Code session and paste it.)
 
 Run it from the regular Terminal app, not a terminal inside Claude: switching closes the Claude app.
 
@@ -53,7 +53,7 @@ Run it from the regular Terminal app, not a terminal inside Claude: switching cl
 ## Good to know
 
 - **Nothing is ever deleted.** A session you delete in one account stays deleted there, and switching never brings it back.
-- **Every switch is backed up** in `~/claude-session-backups/`, and **u** puts things back the way they were.
+- **Every switch is backed up** in `~/claude-session-backups/`, and **u** puts the sessions and the sidebar back the way they were.
 - **Everything stays on your Mac.** Nothing is sent anywhere.
 - **Memories need nothing:** Claude Code's memory and `CLAUDE.md` files are already shared by every account on your Mac.
 - **Chats in the Chat tab** are saved online in each account, so they don't move.
@@ -61,7 +61,7 @@ Run it from the regular Terminal app, not a terminal inside Claude: switching cl
 
 ## How it works
 
-The Claude desktop app keeps one small file per Code session for each account, in `~/Library/Application Support/Claude/claude-code-sessions/<account>/<organization>/`. The conversations themselves live in `~/.claude/projects` and are already shared by every account. Session Mover copies the small files between accounts (newest copy wins, deleted sessions are respected) and rebuilds the app's list of archived sessions. Sidebar sections are stored inside the app, so it reads them and hands you a message for Claude to recreate them.
+The Claude desktop app keeps one small file per Code session for each account, in `~/Library/Application Support/Claude/claude-code-sessions/<account>/<organization>/`. The conversations themselves live in `~/.claude/projects` and are already shared by every account. Session Mover copies the small files between accounts (newest copy wins, deleted sessions are respected) and rebuilds the app's list of archived sessions. Sidebar sections live in the app's own storage (a LevelDB database under `Local Storage`). While the app is closed, Session Mover adds the target account's sections there the same way the app itself writes, after backing the database up; the app picks them up when it opens.
 
 ## License
 

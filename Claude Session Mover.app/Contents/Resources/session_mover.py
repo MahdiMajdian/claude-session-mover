@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 
 HOME = os.path.expanduser("~")
 APP_DIR = os.environ.get("CLAUDE_APP_DIR") or os.path.join(HOME, "Library", "Application Support", "Claude")
@@ -74,7 +75,7 @@ def stamp():
 
 
 # --------------------------------------------------------------------------
-# Read-only reader for the app's Local Storage (LevelDB), for sidebar sections
+# The app's Local Storage (LevelDB): sidebar sections live there
 # --------------------------------------------------------------------------
 
 def _varint(b, i):
@@ -118,96 +119,322 @@ def _entries(d):
         yield key, v
 
 
-_SECTIONS_CACHE = {"sig": None, "data": {}}
+LS_DIR = os.path.join(APP_DIR, "Local Storage", "leveldb")
+SCOPES_KEY = b"LSS-persisted.dframe-group-scopes"     # sections, and which session is in which
+LAYOUT_KEY = b"LSS-persisted.dframe-code-sections"    # each section's place and view settings
 
 
-def read_sections():
-    """{ "account/org": {"names": {gid: name}, "order": {gid: n}, "assign": {sid: gid}} }"""
-    src = os.path.join(APP_DIR, "Local Storage", "leveldb")
-    if not os.path.isdir(src):
-        return {}
-    try:
-        sig = tuple(sorted((p, os.path.getmtime(p)) for p in glob.glob(src + "/*")))
-    except Exception:
-        sig = None
-    if sig and sig == _SECTIONS_CACHE["sig"]:
-        return _SECTIONS_CACHE["data"]
-    tmp = tempfile.mkdtemp(prefix="session-mover-")
-    latest = {}
+def _log_records(b):
+    """Whole records from a LevelDB log file (also the MANIFEST format)."""
+    i = 0; buf = b""
+    while i + 7 <= len(b):
+        left = 32768 - (i % 32768)
+        if left < 7:
+            i += left; continue
+        ln = struct.unpack("<H", b[i + 4:i + 6])[0]; t = b[i + 6]
+        data = b[i + 7:i + 7 + ln]; i += 7 + ln
+        if t == 0:
+            continue
+        buf = data if t in (1, 2) else buf + data
+        if t in (1, 4):
+            yield buf
+
+
+def _scan(db):
+    """{key: (seq, value or None)} for the newest version of every key, and the
+    highest sequence number seen."""
+    latest = {}; top = [0]
 
     def put(k, seq, v):
+        top[0] = max(top[0], seq)
         if k not in latest or latest[k][0] < seq:
             latest[k] = (seq, v)
 
-    try:
-        db = os.path.join(tmp, "db")
-        shutil.copytree(src, db, ignore=shutil.ignore_patterns("LOCK"))
-        for p in glob.glob(db + "/*.ldb"):
+    for p in glob.glob(db + "/*.ldb"):
+        try:
+            with open(p, "rb") as f:
+                f.seek(-48, 2); ft = f.read(48)
+                _, j = _varint(ft, 0); _, j = _varint(ft, j); io, j = _varint(ft, j); isz, j = _varint(ft, j)
+                for _, h in _entries(_block(f, io, isz)):
+                    bo, j = _varint(h, 0); bs, j = _varint(h, j)
+                    for kk, v in _entries(_block(f, bo, bs)):
+                        packed = struct.unpack("<Q", kk[-8:])[0]
+                        put(kk[:-8], packed >> 8, v if (packed & 0xff) == 1 else None)
+        except Exception:
+            pass
+    for p in glob.glob(db + "/*.log"):
+        with open(p, "rb") as f:
+            b = f.read()
+        for buf in _log_records(b):
+            if len(buf) < 12:
+                continue
             try:
-                with open(p, "rb") as f:
-                    f.seek(-48, 2); ft = f.read(48)
-                    _, j = _varint(ft, 0); _, j = _varint(ft, j); io, j = _varint(ft, j); isz, j = _varint(ft, j)
-                    for _, h in _entries(_block(f, io, isz)):
-                        bo, j = _varint(h, 0); bs, j = _varint(h, j)
-                        for kk, v in _entries(_block(f, bo, bs)):
-                            packed = struct.unpack("<Q", kk[-8:])[0]
-                            put(kk[:-8], packed >> 8, v if (packed & 0xff) == 1 else None)
+                seq = struct.unpack("<Q", buf[:8])[0]; cnt = struct.unpack("<I", buf[8:12])[0]; j = 12
+                for n in range(cnt):
+                    ty = buf[j]; j += 1; kl, j = _varint(buf, j); k = buf[j:j + kl]; j += kl
+                    v = None
+                    if ty == 1:
+                        vl, j = _varint(buf, j); v = buf[j:j + vl]; j += vl
+                    put(k, seq + n, v)
             except Exception:
                 pass
-        for p in glob.glob(db + "/*.log"):
-            with open(p, "rb") as f:
-                b = f.read()
-            i = 0; buf = b""
-            while i + 7 <= len(b):
-                left = 32768 - (i % 32768)
-                if left < 7:
-                    i += left; continue
-                ln = struct.unpack("<H", b[i + 4:i + 6])[0]; t = b[i + 6]
-                data = b[i + 7:i + 7 + ln]; i += 7 + ln
-                if t == 0:
-                    continue
-                buf = data if t in (1, 2) else buf + data
-                if t not in (1, 4) or len(buf) < 12:
-                    continue
-                try:
-                    seq = struct.unpack("<Q", buf[:8])[0]; cnt = struct.unpack("<I", buf[8:12])[0]; j = 12
-                    for n in range(cnt):
-                        ty = buf[j]; j += 1; kl, j = _varint(buf, j); k = buf[j:j + kl]; j += kl
-                        v = None
-                        if ty == 1:
-                            vl, j = _varint(buf, j); v = buf[j:j + vl]; j += vl
-                        put(k, seq + n, v)
-                except Exception:
-                    pass
+    return latest, top[0]
+
+
+def _ls_get(latest, suffix):
+    """(full key, parsed JSON) of the Local Storage item whose name is suffix."""
+    for k, (_, v) in latest.items():
+        if k.endswith(b"\x00\x01" + suffix) and v:
+            try:
+                raw = v[1:].decode("utf-16-le") if v[0] == 0 else v[1:].decode("latin-1")
+                return k, json.loads(raw)
+            except Exception:
+                return k, None
+    return None, None
+
+
+_SECTIONS_CACHE = {"sig": None, "data": {}, "raw": None}
+
+
+def read_sidebar():
+    """The raw sidebar data: {"scopes": {account: {...}}, "layout": {account: {...}}}."""
+    if not os.path.isdir(LS_DIR):
+        return {"scopes": {}, "layout": {}}
+    try:
+        sig = tuple(sorted((p, os.path.getmtime(p)) for p in glob.glob(LS_DIR + "/*")))
+    except Exception:
+        sig = None
+    if sig and sig == _SECTIONS_CACHE["sig"] and _SECTIONS_CACHE["raw"] is not None:
+        return _SECTIONS_CACHE["raw"]
+    tmp = tempfile.mkdtemp(prefix="session-mover-")
+    raw = {"scopes": {}, "layout": {}}
+    try:
+        db = os.path.join(tmp, "db")
+        shutil.copytree(LS_DIR, db, ignore=shutil.ignore_patterns("LOCK"))
+        latest, _ = _scan(db)
+        _, sc = _ls_get(latest, SCOPES_KEY)
+        _, ly = _ls_get(latest, LAYOUT_KEY)
+        raw = {"scopes": (sc or {}).get("value") or {}, "layout": (ly or {}).get("value") or {}}
     except Exception:
         pass
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+    _SECTIONS_CACHE["sig"] = sig
+    _SECTIONS_CACHE["raw"] = raw
+    return raw
 
-    def value(suffix):
-        for k, (_, v) in latest.items():
-            if k.endswith(suffix) and v:
-                try:
-                    raw = v[1:].decode("utf-16-le") if v[0] == 0 else v[1:].decode("latin-1")
-                    return json.loads(raw).get("value", {}) or {}
-                except Exception:
-                    return {}
-        return {}
 
-    scopes = value(b"LSS-persisted.dframe-group-scopes")
-    secs = value(b"LSS-persisted.dframe-code-sections")
+def read_sections():
+    """{ "account/org": {"names": {gid: name}, "order": {gid: n}, "assign": {sid: gid}} }"""
+    raw = read_sidebar()
     out = {}
-    for key, sc in scopes.items():
+    for key, sc in raw["scopes"].items():
         names = {g["id"]: g.get("name", "") for g in sc.get("groups", []) if g.get("mode", "code") == "code"}
-        order = {s.get("id"): s.get("order", 999) for s in (secs.get(key) or {}).get("sections", [])}
+        order = {s.get("id"): s.get("order", 999) for s in (raw["layout"].get(key) or {}).get("sections", [])}
         assign = {}
         for k, gid in (sc.get("assignments") or {}).items():
             if k.startswith("code:") and gid in names:
                 assign[k[5:]] = gid
         out[key] = {"names": names, "order": order, "assign": assign}
-    _SECTIONS_CACHE["sig"] = sig
-    _SECTIONS_CACHE["data"] = out
     return out
+
+
+# ---- writing (only while the Claude app is closed) ------------------------
+
+_CRC_TABLE = []
+
+
+def _crc32c(data):
+    if not _CRC_TABLE:
+        for n in range(256):
+            c = n
+            for _ in range(8):
+                c = (c >> 1) ^ 0x82F63B78 if c & 1 else c >> 1
+            _CRC_TABLE.append(c)
+    c = 0xFFFFFFFF
+    for x in data:
+        c = _CRC_TABLE[(c ^ x) & 0xFF] ^ (c >> 8)
+    return c ^ 0xFFFFFFFF
+
+
+def _masked_crc(data):
+    c = _crc32c(data)
+    return ((((c >> 15) | (c << 17)) & 0xFFFFFFFF) + 0xA282EAD8) & 0xFFFFFFFF
+
+
+def _put_varint(n):
+    out = bytearray()
+    while n >= 0x80:
+        out.append((n & 0x7F) | 0x80); n >>= 7
+    out.append(n)
+    return bytes(out)
+
+
+def _manifest(db):
+    """(last sequence, current log number) from the MANIFEST."""
+    with open(os.path.join(db, "CURRENT")) as f:
+        name = f.read().strip()
+    with open(os.path.join(db, name), "rb") as f:
+        b = f.read()
+    last = lognum = 0
+    for rec in _log_records(b):
+        i = 0
+        while i < len(rec):
+            tag, i = _varint(rec, i)
+            if tag == 1:
+                n, i = _varint(rec, i); i += n
+            elif tag in (2, 3, 4, 9):
+                v, i = _varint(rec, i)
+                if tag == 4:
+                    last = max(last, v)
+                elif tag == 2:
+                    lognum = v
+            elif tag == 5:
+                _, i = _varint(rec, i); n, i = _varint(rec, i); i += n
+            elif tag == 6:
+                _, i = _varint(rec, i); _, i = _varint(rec, i)
+            elif tag == 7:
+                for _ in range(3):
+                    _, i = _varint(rec, i)
+                for _ in range(2):
+                    n, i = _varint(rec, i); i += n
+            else:
+                break
+    return last, lognum
+
+
+def _ldb_put(db, items, seq):
+    """Append one write batch to the database's current log, the way LevelDB
+    itself would. The app replays it the next time it opens."""
+    _, lognum = _manifest(db)
+    logs = sorted((int(os.path.basename(p).split(".")[0]), p) for p in glob.glob(db + "/*.log"))
+    logs = [p for n, p in logs if n >= lognum]
+    if not logs:
+        raise RuntimeError("the app's storage has no open log")
+    payload = struct.pack("<QI", seq, len(items)) + b"".join(
+        b"\x01" + _put_varint(len(k)) + k + _put_varint(len(v)) + v for k, v in items)
+    with open(logs[-1], "r+b") as f:
+        f.seek(0, 2); off = f.tell(); out = bytearray(); first = True
+        while True:
+            left = 32768 - (off % 32768)
+            if left < 7:
+                out += b"\x00" * left; off += left; continue
+            frag, payload = payload[:left - 7], payload[left - 7:]
+            last = not payload
+            t = (1 if last else 2) if first else (4 if last else 3)
+            out += struct.pack("<IHB", _masked_crc(bytes([t]) + frag), len(frag), t) + frag
+            off += 7 + len(frag); first = False
+            if last:
+                break
+        f.write(out); f.flush(); os.fsync(f.fileno())
+
+
+def _ls_value(obj):
+    text = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+    try:
+        return b"\x01" + text.encode("latin-1")
+    except UnicodeEncodeError:
+        return b"\x00" + text.encode("utf-16-le")
+
+
+def merge_sidebar(scopes, layout, src_key, dst_key, present):
+    """The target's sidebar with the source's sections added: same names, same
+    sessions in them (those the target has), same order and view settings.
+    Sections the target already has (by name) are reused, never duplicated.
+    Returns (scope entry, layout entry, names created, sessions filed)."""
+    s_sc = scopes.get(src_key) or {}
+    d_sc = json.loads(json.dumps(scopes.get(dst_key) or {}))
+    d_sc.setdefault("groups", []); d_sc.setdefault("assignments", {}); d_sc.setdefault("order", {})
+    by_name = {g.get("name"): g["id"] for g in d_sc["groups"] if g.get("mode", "code") == "code"}
+    remap = {}; created = []
+    place = {x.get("id"): x.get("order", 999) for x in (layout.get(src_key) or {}).get("sections") or []}
+    for g in sorted(s_sc.get("groups", []), key=lambda g: place.get(g.get("id"), 999)):
+        if g.get("mode", "code") != "code":
+            continue
+        if g.get("name") in by_name:
+            remap[g["id"]] = by_name[g["name"]]
+        else:
+            nid = "cg-%s" % uuid.uuid4()
+            d_sc["groups"].append(dict(g, id=nid)); by_name[g.get("name")] = nid
+            remap[g["id"]] = nid; created.append(g.get("name", ""))
+    filed = 0
+    for k, gid in (s_sc.get("assignments") or {}).items():
+        if k.startswith("code:") and gid in remap and k[5:] in present and d_sc["assignments"].get(k) != remap[gid]:
+            d_sc["assignments"][k] = remap[gid]; filed += 1
+    for gid, members in (s_sc.get("order") or {}).items():
+        if gid in remap:
+            mine = [k for k in members if k[5:] in present]
+            rest = [k for k in d_sc["order"].get(remap[gid], []) if k not in mine]
+            d_sc["order"][remap[gid]] = mine + rest
+
+    s_list = (layout.get(src_key) or {}).get("sections") or []
+    d_entry = json.loads(json.dumps(layout.get(dst_key) or {}))
+    d_list = d_entry.get("sections") or []
+    if not any(x.get("kind") == "manual" for x in d_list):
+        # A sidebar with no sections of its own takes the source's whole layout.
+        d_list = [dict(x, id=remap[x["id"]]) if x.get("kind") == "manual" else dict(x)
+                  for x in s_list if x.get("kind") != "manual" or x.get("id") in remap]
+    else:
+        have = {x.get("id") for x in d_list}
+        add = [dict(x, id=remap[x["id"]]) for x in s_list
+               if x.get("kind") == "manual" and x.get("id") in remap and remap[x["id"]] not in have]
+        at = next((i for i, x in enumerate(d_list) if x.get("kind") == "sessions"), len(d_list))
+        d_list = d_list[:at] + add + d_list[at:]
+    for n, x in enumerate(d_list):
+        x["order"] = n
+    d_entry["sections"] = d_list
+    return d_sc, d_entry, created, filed
+
+
+def sync_sidebar(target_key, source_key=None):
+    """Give the target account the sidebar sections of the account you were
+    using. Only while Claude is closed. Backs up the app's storage first.
+    Returns None when there is nothing to bring, else what was done."""
+    if claude_running():
+        raise RuntimeError("the Claude app is open")
+    if not os.path.isdir(LS_DIR):
+        return None
+    latest, top = _scan(LS_DIR)
+    sk, sc_obj = _ls_get(latest, SCOPES_KEY)
+    lk, ly_obj = _ls_get(latest, LAYOUT_KEY)
+    if not sk or not sc_obj:
+        return None
+    scopes = sc_obj.get("value") or {}
+    layout = ((ly_obj or {}).get("value") or {})
+
+    def ngroups(k):
+        return len([g for g in (scopes.get(k) or {}).get("groups", []) if g.get("mode", "code") == "code"])
+
+    if not source_key:
+        live = [k for k in scopes if k != target_key and ngroups(k)
+                and os.path.isdir(os.path.join(SESSIONS, *k.split("/")))]
+        signed = [k for k in live if k.split("/")[0] == signed_in_account()]
+        source_key = (signed or sorted(live, key=ngroups, reverse=True) or [None])[0]
+    if not source_key or source_key == target_key or not ngroups(source_key):
+        return None
+    present = set(load_sessions(os.path.join(SESSIONS, *target_key.split("/"))).keys())
+    d_sc, d_ly, created, filed = merge_sidebar(scopes, layout, source_key, target_key, present)
+    if not created and not filed and d_ly == (layout.get(target_key) or {}):
+        return {"from": source_key, "created": [], "filed": 0, "backup": None}
+
+    os.makedirs(BACKUPS, exist_ok=True)
+    bid = "%s-sidebar" % stamp(); n = 2
+    while os.path.exists(os.path.join(BACKUPS, bid)):
+        bid = "%s-sidebar-%d" % (stamp(), n); n += 1
+    shutil.copytree(LS_DIR, os.path.join(BACKUPS, bid, "leveldb"), ignore=shutil.ignore_patterns("LOCK"))
+    write_json_atomic(os.path.join(BACKUPS, bid, "backup.json"),
+                      {"kind": "sidebar", "target": target_key, "createdAt": stamp()})
+
+    now = int(time.time() * 1000)
+    scopes[target_key] = d_sc
+    items = [(sk, _ls_value(dict(sc_obj, value=scopes, timestamp=now)))]
+    if lk:
+        layout[target_key] = d_ly
+        items.append((lk, _ls_value(dict(ly_obj, value=layout, timestamp=now))))
+    _manifest_last, _ = _manifest(LS_DIR)
+    _ldb_put(LS_DIR, items, max(top, _manifest_last) + 1)
+    _SECTIONS_CACHE["sig"] = None
+    return {"from": source_key, "created": created, "filed": filed, "backup": bid}
 
 
 # --------------------------------------------------------------------------
@@ -460,6 +687,17 @@ def restore_backup(bid):
         raise ValueError("Quit the Claude app first.")
     path = os.path.join(BACKUPS, os.path.basename(bid))
     meta = read_json(os.path.join(path, "backup.json"), {}) or {}
+    if meta.get("kind") == "sidebar":
+        src = os.path.join(path, "leveldb")
+        if not os.path.isfile(os.path.join(src, "CURRENT")):
+            raise ValueError("That sidebar backup is incomplete.")
+        for f in os.listdir(LS_DIR):
+            if f != "LOCK":
+                os.remove(os.path.join(LS_DIR, f))
+        for f in os.listdir(src):
+            shutil.copy2(os.path.join(src, f), os.path.join(LS_DIR, f))
+        _SECTIONS_CACHE["sig"] = None
+        return {"restored": "sidebar"}
     key = meta.get("target", "")
     if not key or not os.path.isdir(os.path.join(path, "sessions")):
         raise ValueError("That backup can't be restored by this app.")
@@ -572,10 +810,17 @@ def switch_to(target_key):
         added += r["add"]; updated += r["update"]
         if r.get("backup"):
             backups.append(r["backup"])
+    # Bring the sidebar sections along too (needs Claude closed).
+    try:
+        sidebar = sync_sidebar(target_key)
+        if sidebar and sidebar.get("backup"):
+            backups.append(sidebar["backup"])
+    except Exception as e:
+        sidebar = {"error": str(e)}
     s = load_settings()
     s["lastSwitch"] = {"backups": backups, "at": time.time(), "target": target_key}
     write_json_atomic(SETTINGS, s)
-    return added, updated, backups
+    return added, updated, backups, sidebar
 
 
 def undo_last_switch():
@@ -752,7 +997,7 @@ class UI:
                 return
         self.draw("Bringing your sessions into %s…" % name)
         try:
-            added, updated, _ = switch_to(a["key"])
+            added, updated, _, sidebar = switch_to(a["key"])
         except Exception as e:
             self.msg, self.bad = "Something went wrong: %s. Nothing was deleted." % e, True
             return
@@ -764,7 +1009,15 @@ class UI:
             lines.append("Open the Claude app: you're already signed into %s." % name)
         else:
             lines.append("Now open the Claude app, log out (your name, bottom left), and log in as %s." % name)
-        sec = section_message(a["key"])
+        sec = None
+        if sidebar and sidebar.get("created"):
+            names = sidebar["created"]
+            lines.append("Your sidebar sections came along too: %s." % (
+                ", ".join(names[:4]) + (" and %d more" % (len(names) - 4) if len(names) > 4 else "")))
+        elif sidebar and sidebar.get("filed"):
+            lines.append("Your sidebar sections are up to date too.")
+        elif not sidebar or sidebar.get("error"):
+            sec = section_message(a["key"])
         if sec:
             try:
                 if TEST_MODE:
@@ -804,12 +1057,12 @@ class UI:
             if not self.quit_claude():
                 self.msg, self.bad = "Claude didn't close. Quit it yourself (⌘Q), then press u again.", True
                 return
-        if not self.ask("Put every account's session list back the way it was before the last switch?"):
+        if not self.ask("Put every account's sessions and sidebar back the way they were before the last switch?"):
             return
         try:
             undo_last_switch()
             self.load()
-            self.msg, self.bad = "✓ Undone. The session lists are back as they were.", False
+            self.msg, self.bad = "✓ Undone. The session lists and sidebar are back as they were.", False
         except Exception as e:
             self.msg, self.bad = "Couldn't undo: %s" % e, True
 
